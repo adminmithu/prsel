@@ -2027,6 +2027,9 @@ async def _handle_sms_webhook(request: web.Request) -> web.Response:
 
 async def _start_sms_server() -> None:
     app = web.Application()
+    app.router.add_get(
+        "/", lambda _: web.json_response({"status": "ok", "bot": "Pro PROXYA Seller"})
+    )
     app.router.add_post("/api/sms-webhook", _handle_sms_webhook)
     app.router.add_get("/health", lambda _: web.json_response({"status": "ok"}))
     runner = web.AppRunner(app)
