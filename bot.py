@@ -13,6 +13,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BotCommand,
     BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
@@ -2057,6 +2058,9 @@ async def main() -> None:
     asyncio.create_task(_daily_24h_report_loop(bot))
     logger.info("Starting Pro PROXYA Seller Bot...")
     await bot.delete_webhook(drop_pending_updates=True)
+    await bot.set_my_commands(
+        [BotCommand(command="start", description="Start / Main Menu")]
+    )
     await _alert_admins(
         bot,
         "⚡ <b>BOT STARTED ONLINE</b>\n"
