@@ -407,6 +407,21 @@ async def get_user_account_orders(
         return [_format_account_order(dict(r)) for r in rows]
 
 
+async def get_user_proxy_account_orders(
+    user_id: int, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Return account_orders that are proxy purchases (contain 4-part ip:port:user:pass or 'proxy' in title)."""
+    all_orders = await get_user_account_orders(user_id, limit=25)
+    proxies = []
+    for o in all_orders:
+        first = str(o["accounts"][0]) if o.get("accounts") else ""
+        if "proxy" in str(o.get("product_title", "")).lower() or len(first.split(":")) == 4:
+            proxies.append(o)
+        if len(proxies) >= limit:
+            break
+    return proxies
+
+
 async def save_sms_payment(
     trx_id: str, method: str, amount: float, sender_number: str, raw_text: str
 ) -> bool:

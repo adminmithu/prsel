@@ -347,15 +347,25 @@ async def _render_orders_tab(user_id: int, tab: str) -> tuple[str, Any]:
             )
         return "\n".join(lines), kb.orders_tabs_kb("deposits")
 
-    # Default: proxies tab
-    orders = await db.get_user_orders(user_id, limit=5)
-    if not orders:
+    # Default: proxies tab (pulls proxy orders from account_orders + legacy orders)
+    proxy_acc_orders = await db.get_user_proxy_account_orders(user_id, limit=5)
+    legacy_orders = await db.get_user_orders(user_id, limit=5)
+    if not proxy_acc_orders and not legacy_orders:
         return (
             "🌐 <b>YOUR ACTIVE PROXIES</b>\n\nNo proxy orders yet. Tap <b>🛍️ Shop</b> to buy!",
             kb.my_proxies_kb([]),
         )
+
     blocks = ["🌐 <b>YOUR ACTIVE PROXIES</b>\n━━━━━━━━━━━━━━━━━━━━━━"]
-    for o in orders:
+    usage_targets: list[dict[str, Any]] = []
+    for o in proxy_acc_orders:
+        first_line = str(o["accounts"][0]) if o.get("accounts") else ""
+        blocks.append(
+            f"🔹 <b>Order #{o['id']}</b> · <b>{html.escape(o['product_title'])}</b> ({o['quantity']}x)\n"
+            f"{_format_account_line(first_line)}"
+        )
+        usage_targets.append({"id": o["id"], "source": "acc"})
+    for o in legacy_orders:
         exp = o["expires_at"][:10]
         px = o["proxies"][0] if o["proxies"] else {}
         blocks.append(
@@ -363,7 +373,9 @@ async def _render_orders_tab(user_id: int, tab: str) -> tuple[str, Any]:
             f"⏳ <b>Expires:</b> {exp}\n"
             f"📋 <code>{html.escape(px.get('formatted', ''))}</code></blockquote>"
         )
-    return "\n".join(blocks), kb.my_proxies_kb(orders)
+        usage_targets.append({"id": o["id"], "source": "legacy"})
+
+    return "\n".join(blocks), kb.my_proxies_kb(usage_targets)
 
 
 @router.message(F.text == "📦 Orders")
@@ -463,13 +475,23 @@ async def fsm_usage_username(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("usage_order:"))
 async def cb_usage_order(callback: CallbackQuery) -> None:
     order_id = int(callback.data.split(":", 1)[1])
-    orders = await db.get_user_orders(callback.from_user.id, limit=20)
-    order = next((o for o in orders if o["id"] == order_id), None)
-    if not order or not order.get("proxies"):
+    username = ""
+
+    # Check account_orders first (Hotmail143 proxy orders)
+    acc_orders = await db.get_user_account_orders(callback.from_user.id, limit=25)
+    acc_match = next((o for o in acc_orders if o["id"] == order_id), None)
+    if acc_match and acc_match.get("accounts"):
+        username = str(acc_match["accounts"][0])
+    else:
+        orders = await db.get_user_orders(callback.from_user.id, limit=20)
+        order = next((o for o in orders if o["id"] == order_id), None)
+        if order and order.get("proxies"):
+            username = order["proxies"][0].get("username", "")
+
+    if not username:
         await callback.answer("Order not found.", show_alert=True)
         return
 
-    username = order["proxies"][0].get("username", "")
     await callback.answer("Checking live usage...")
     try:
         data = await fetch_h143_usage(username)
@@ -568,7 +590,7 @@ async def msg_how_to_use(message: Message) -> None:
 
 
 def _format_account_line(raw: str) -> str:
-    """Format an account line with separate click-to-copy code blocks for email & password."""
+    """Format an account or proxy line with separate click-to-copy code blocks."""
     line = raw.strip()
     if "----" in line:
         parts = [p.strip() for p in line.split("----", 1)]
@@ -579,9 +601,18 @@ def _format_account_line(raw: str) -> str:
             extra = " | ".join(f"<code>{html.escape(x)}</code>" for x in parts[2:])
             base = f"📧 <code>{html.escape(parts[0])}</code> | 🔑 <code>{html.escape(parts[1])}</code>"
             return f"{base} | {extra}" if extra else base
-    if ":" in line and line.count(":") == 1:
-        u, p = [x.strip() for x in line.split(":", 1)]
-        return f"📧 <code>{html.escape(u)}</code> | 🔑 <code>{html.escape(p)}</code>"
+    if ":" in line:
+        parts = [x.strip() for x in line.split(":")]
+        if len(parts) == 4:
+            return (
+                f"<blockquote>🌐 <b>IP   :</b> <code>{html.escape(parts[0])}</code>\n"
+                f"🔌 <b>Port :</b> <code>{html.escape(parts[1])}</code>\n"
+                f"👤 <b>User :</b> <code>{html.escape(parts[2])}</code>\n"
+                f"🔑 <b>Pass :</b> <code>{html.escape(parts[3])}</code></blockquote>\n"
+                f"📋 <code>{html.escape(line)}</code>"
+            )
+        if len(parts) == 2:
+            return f"📧 <code>{html.escape(parts[0])}</code> | 🔑 <code>{html.escape(parts[1])}</code>"
     return f"<code>{html.escape(line)}</code>"
 
 
@@ -804,7 +835,8 @@ async def cb_mail_buy(callback: CallbackQuery) -> None:
         f"📧 <b>Product:</b> <b>{html.escape(order['product_title'])}</b>\n"
         f"<blockquote>🔢 <b>Quantity:</b> {quantity}x | <b>Status:</b> {order['status']}</blockquote>\n"
         f"💳 <b>Paid:</b> {sym}{sell_total:.2f} | 💰 <b>Balance:</b> {sym}{new_bal:.2f}\n\n"
-        f"🔑 <b>DELIVERED ACCOUNTS:</b>\n{acc_preview}"
+        f"🔑 <b>DELIVERED CREDENTIALS:</b>\n{acc_preview}",
+        reply_markup=kb.order_success_kb(product_id),
     )
     if len(accounts) > 5:
         txt_bytes = "\n".join(accounts).encode("utf-8")

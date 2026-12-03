@@ -529,6 +529,28 @@ def deposit_success_kb() -> InlineKeyboardMarkup:
     )
 
 
+def order_success_kb(product_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🛒 আবার কিনুন (Buy Again)",
+                    callback_data=f"mail_prod:{product_id}",
+                    style="success",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🛍️ Shop", callback_data="shop_home", style="primary"
+                ),
+                InlineKeyboardButton(
+                    text="📊 MB Check", callback_data="usage_manual", style="primary"
+                ),
+            ],
+        ]
+    )
+
+
 def deposit_mismatch_kb(method: str, support_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
