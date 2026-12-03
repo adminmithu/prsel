@@ -514,6 +514,21 @@ def deposit_submit_kb(method: str) -> InlineKeyboardMarkup:
     )
 
 
+def deposit_success_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🛍️ Shop Now", callback_data="shop_home", style="primary"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Close", callback_data="buy_close", style="danger"
+                ),
+            ]
+        ]
+    )
+
+
 def deposit_mismatch_kb(method: str, support_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

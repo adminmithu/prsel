@@ -1347,15 +1347,19 @@ async def fsm_dep_trx(message: Message, state: FSMContext, bot: Bot) -> None:
         updated = await db.get_user(user["telegram_id"])
         new_bal = updated["balance"] if updated else amount
         await message.answer(
-            f"🎉 <b>INSTANT DEPOSIT VERIFIED!</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"<blockquote>🆔 <b>Receipt ID:</b> #{verified['id']}\n"
-            f"🏦 <b>Method:</b> {method.upper()}\n"
-            f"💵 <b>Added Amount:</b> <b>{sym}{verified['amount']:.2f}</b>\n"
-            f"🧾 <b>TrxID:</b> <code>{html.escape(trx_id)}</code>\n"
-            f"⚡ <b>Status:</b> AUTO-APPROVED</blockquote>\n\n"
-            f"💰 <b>New Wallet Balance:</b> <b>{sym}{new_bal:.2f}</b>",
+            "💳 ব্যালেন্স আপডেট হয়েছে!",
             reply_markup=kb.main_menu_kb(_is_admin(message.from_user.id)),
+        )
+        await message.answer(
+            f"✅ <b>DEPOSIT SUCCESSFUL</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"<blockquote>💵 <b>Amount Added:</b> <b>{sym}{verified['amount']:.2f}</b>\n"
+            f"🏦 <b>Method:</b> {method.title()}  •  <b>Status:</b> Verified ✓\n"
+            f"🧾 <b>TrxID:</b> <code>{html.escape(trx_id)}</code>\n"
+            f"🆔 <b>Receipt:</b> <code>#{verified['id']}</code></blockquote>\n\n"
+            f"💰 <b>Wallet Balance:</b> <b>{sym}{new_bal:.2f}</b>\n"
+            f"🛍️ <i>Funds are ready — tap Shop to order!</i>",
+            reply_markup=kb.deposit_success_kb(),
         )
         for admin_id in settings.admin_ids:
             try:
