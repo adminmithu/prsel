@@ -81,24 +81,30 @@ async def init_db() -> None:
         )
         await db.execute(
             """
-            CREATE TABLE IF NOT EXISTS sms_payments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                trx_id TEXT UNIQUE NOT NULL,
-                method TEXT NOT NULL,
-                amount REAL NOT NULL,
-                sender_number TEXT,
-                raw_text TEXT,
-                claimed_by INTEGER,
-                claimed_at TEXT,
-                created_at TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             )
             """
         )
         await db.execute(
             """
-            CREATE TABLE IF NOT EXISTS bot_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS otp_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                upstream_order_id TEXT NOT NULL,
+                service_id TEXT NOT NULL,
+                service_name TEXT NOT NULL,
+                country TEXT,
+                phone_number TEXT NOT NULL,
+                otp_code TEXT,
+                cost_price REAL NOT NULL,
+                sell_price REAL NOT NULL,
+                profit REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'waiting',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users (telegram_id)
             )
             """
         )
@@ -108,6 +114,15 @@ async def init_db() -> None:
             )
         except Exception:
             pass
+        try:
+            await db.execute(
+                "ALTER TABLE deposits ADD COLUMN pp_id TEXT"
+            )
+        except Exception:
+            pass
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_deposits_pp_id ON deposits (pp_id)"
+        )
         await db.commit()
 
 
@@ -422,86 +437,168 @@ async def get_user_proxy_account_orders(
     return proxies
 
 
-async def save_sms_payment(
-    trx_id: str, method: str, amount: float, sender_number: str, raw_text: str
-) -> bool:
+async def create_piprapay_deposit(
+    user_id: int, amount: float, pp_id: str = ""
+) -> dict[str, Any]:
     now = _utcnow()
-    clean_trx = trx_id.strip().upper()
+    clean_pp = str(pp_id or "").strip()
+    trx_placeholder = clean_pp or f"PP-PENDING-{int(datetime.now(timezone.utc).timestamp())}"
     async with aiosqlite.connect(settings.db_path) as db:
+        db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             """
-            INSERT OR IGNORE INTO sms_payments (
-                trx_id, method, amount, sender_number, raw_text, created_at
+            INSERT INTO deposits (
+                user_id, method, amount, sender_number, trx_id, pp_id, status, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, 'piprapay', ?, 'PipraPay', ?, ?, 'pending', ?, ?)
             """,
-            (clean_trx, method.lower(), round(amount, 2), sender_number, raw_text, now),
+            (user_id, round(float(amount), 2), trx_placeholder, clean_pp or None, now, now),
         )
         await db.commit()
-        return cursor.rowcount > 0
+        row_cur = await db.execute("SELECT * FROM deposits WHERE id = ?", (cursor.lastrowid,))
+        row = await row_cur.fetchone()
+        return dict(row) if row else {}
 
 
-async def claim_sms_payment(
-    user_id: int, method: str, expected_amount: float, sender_number: str, trx_id: str
-) -> Optional[dict[str, Any]]:
+async def attach_piprapay_id(deposit_id: int, pp_id: str) -> None:
     now = _utcnow()
-    clean_trx = trx_id.strip().upper()
+    clean_pp = str(pp_id).strip()
+    if not clean_pp:
+        return
+    async with aiosqlite.connect(settings.db_path) as db:
+        await db.execute(
+            """
+            UPDATE deposits
+            SET pp_id = ?, trx_id = ?, updated_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (clean_pp, clean_pp, now, deposit_id),
+        )
+        await db.commit()
+
+
+async def get_deposit_by_pp_id(pp_id: str) -> Optional[dict[str, Any]]:
+    clean_pp = str(pp_id).strip()
     async with aiosqlite.connect(settings.db_path) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            """
-            SELECT * FROM sms_payments
-            WHERE UPPER(trx_id) = ? AND claimed_by IS NULL
-            """,
-            (clean_trx,),
+            "SELECT * FROM deposits WHERE pp_id = ? OR trx_id = ? ORDER BY id DESC LIMIT 1",
+            (clean_pp, clean_pp),
         )
-        sms = await cur.fetchone()
-        if not sms:
-            return None
+        row = await cur.fetchone()
+        return dict(row) if row else None
 
-        sms_amount = float(sms["amount"])
-        if abs(sms_amount - float(expected_amount)) > 0.5:
-            return None
 
-        upd = await db.execute(
-            """
-            UPDATE sms_payments
-            SET claimed_by = ?, claimed_at = ?
-            WHERE id = ? AND claimed_by IS NULL
-            """,
-            (user_id, now, sms["id"]),
-        )
-        if upd.rowcount == 0:
+async def complete_piprapay_deposit(
+    *,
+    pp_id: str,
+    deposit_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    amount: float,
+    method: str = "piprapay",
+    sender_number: str = "",
+    trx_id: str = "",
+    admin_note: str = "Auto-verified via PipraPay",
+) -> tuple[Optional[dict[str, Any]], bool]:
+    """
+    Idempotently mark a PipraPay deposit as approved and credit user balance.
+    Returns (deposit_dict, newly_approved).
+    """
+    now = _utcnow()
+    clean_pp = str(pp_id).strip()
+    clean_trx = (trx_id or clean_pp).strip().upper()
+    clean_method = (method or "piprapay").strip().lower()
+    clean_sender = (sender_number or "PipraPay").strip()
+    credit_amount = round(float(amount), 2)
+
+    async with aiosqlite.connect(settings.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        dep = None
+        if deposit_id:
+            cur = await db.execute("SELECT * FROM deposits WHERE id = ?", (int(deposit_id),))
+            dep = await cur.fetchone()
+        if not dep and clean_pp:
+            cur = await db.execute(
+                "SELECT * FROM deposits WHERE pp_id = ? OR trx_id = ? ORDER BY id DESC LIMIT 1",
+                (clean_pp, clean_pp),
+            )
+            dep = await cur.fetchone()
+
+        if dep:
+            if dep["status"] == "approved":
+                return dict(dep), False
+            if dep["status"] != "pending":
+                return dict(dep), False
+
+            upd = await db.execute(
+                """
+                UPDATE deposits
+                SET status = 'approved',
+                    method = ?,
+                    amount = ?,
+                    sender_number = ?,
+                    trx_id = ?,
+                    pp_id = COALESCE(pp_id, ?),
+                    admin_note = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (
+                    clean_method,
+                    credit_amount,
+                    clean_sender,
+                    clean_trx,
+                    clean_pp or None,
+                    admin_note,
+                    now,
+                    dep["id"],
+                ),
+            )
+            if upd.rowcount == 0:
+                await db.commit()
+                cur2 = await db.execute("SELECT * FROM deposits WHERE id = ?", (dep["id"],))
+                row2 = await cur2.fetchone()
+                return (dict(row2) if row2 else None), False
+
+            await db.execute(
+                "UPDATE users SET balance = ROUND(balance + ?, 2) WHERE telegram_id = ?",
+                (credit_amount, dep["user_id"]),
+            )
             await db.commit()
-            return None
+            cur2 = await db.execute("SELECT * FROM deposits WHERE id = ?", (dep["id"],))
+            row2 = await cur2.fetchone()
+            return (dict(row2) if row2 else None), True
 
-        dep_cur = await db.execute(
+        if not user_id:
+            return None, False
+
+        ins = await db.execute(
             """
             INSERT INTO deposits (
-                user_id, method, amount, sender_number, trx_id, status, admin_note, created_at, updated_at
+                user_id, method, amount, sender_number, trx_id, pp_id, status, admin_note, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, 'approved', 'Auto-verified via SMS', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)
             """,
             (
-                user_id,
-                method.lower(),
-                sms_amount,
-                sender_number.strip(),
+                int(user_id),
+                clean_method,
+                credit_amount,
+                clean_sender,
                 clean_trx,
+                clean_pp or None,
+                admin_note,
                 now,
                 now,
             ),
         )
         await db.execute(
             "UPDATE users SET balance = ROUND(balance + ?, 2) WHERE telegram_id = ?",
-            (sms_amount, user_id),
+            (credit_amount, int(user_id)),
         )
         await db.commit()
-        row_cur = await db.execute(
-            "SELECT * FROM deposits WHERE id = ?", (dep_cur.lastrowid,)
-        )
-        dep = await row_cur.fetchone()
-        return dict(dep) if dep else None
+        cur2 = await db.execute("SELECT * FROM deposits WHERE id = ?", (ins.lastrowid,))
+        row2 = await cur2.fetchone()
+        return (dict(row2) if row2 else None), True
 
 
 async def get_all_user_ids() -> list[int]:
@@ -627,3 +724,93 @@ def _format_order(row: dict[str, Any]) -> dict[str, Any]:
     except json.JSONDecodeError:
         row["proxies"] = []
     return row
+
+
+async def create_otp_order(
+    *,
+    user_id: int,
+    upstream_order_id: str,
+    service_id: str,
+    service_name: str,
+    country: str,
+    phone_number: str,
+    cost_price: float,
+    sell_price: float,
+) -> dict[str, Any]:
+    now = _utcnow()
+    profit = round(float(sell_price) - float(cost_price), 2)
+    async with aiosqlite.connect(settings.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """
+            INSERT INTO otp_orders (
+                user_id, upstream_order_id, service_id, service_name, country,
+                phone_number, cost_price, sell_price, profit, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
+            """,
+            (
+                user_id,
+                str(upstream_order_id),
+                str(service_id),
+                service_name,
+                country,
+                phone_number,
+                round(float(cost_price), 2),
+                round(float(sell_price), 2),
+                profit,
+                now,
+                now,
+            ),
+        )
+        await db.commit()
+        row_cur = await db.execute("SELECT * FROM otp_orders WHERE id = ?", (cur.lastrowid,))
+        row = await row_cur.fetchone()
+        return dict(row) if row else {}
+
+
+async def get_otp_order(order_id: int) -> Optional[dict[str, Any]]:
+    async with aiosqlite.connect(settings.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM otp_orders WHERE id = ?", (order_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def update_otp_order_code(order_id: int, otp_code: str) -> Optional[dict[str, Any]]:
+    now = _utcnow()
+    async with aiosqlite.connect(settings.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute(
+            "UPDATE otp_orders SET otp_code = ?, status = 'completed', updated_at = ? WHERE id = ?",
+            (otp_code, now, order_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM otp_orders WHERE id = ?", (order_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def cancel_and_refund_otp_order(order_id: int) -> tuple[Optional[dict[str, Any]], bool]:
+    now = _utcnow()
+    async with aiosqlite.connect(settings.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        upd = await db.execute(
+            "UPDATE otp_orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'waiting'",
+            (now, order_id),
+        )
+        if upd.rowcount == 0:
+            await db.commit()
+            cur = await db.execute("SELECT * FROM otp_orders WHERE id = ?", (order_id,))
+            row = await cur.fetchone()
+            return (dict(row) if row else None), False
+
+        cur = await db.execute("SELECT * FROM otp_orders WHERE id = ?", (order_id,))
+        order = await cur.fetchone()
+        if order:
+            await db.execute(
+                "UPDATE users SET balance = ROUND(balance + ?, 2) WHERE telegram_id = ?",
+                (order["sell_price"], order["user_id"]),
+            )
+        await db.commit()
+        return (dict(order) if order else None), True

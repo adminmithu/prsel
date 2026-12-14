@@ -52,7 +52,10 @@ def admin_menu_kb(maintenance: bool = False) -> ReplyKeyboardMarkup:
                 KeyboardButton(text="📢 Broadcast", style="primary"),
             ],
             [
-                KeyboardButton(text="💲 Set Markup %", style="primary"),
+                KeyboardButton(text="💲 Profit & Markup", style="primary"),
+                KeyboardButton(text="🔀 Product ON/OFF", style="primary"),
+            ],
+            [
                 KeyboardButton(text="🏦 Reseller Balance", style="primary"),
             ],
             [
@@ -84,51 +87,146 @@ def user_ban_kb(target_id: int, is_banned: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
 
 
-def shop_home_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
+def shop_home_kb(disabled_groups: set[str] | None = None) -> InlineKeyboardMarkup:
+    dis = disabled_groups or set()
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="🔍 Search Any Product (Live)",
+                switch_inline_query_current_chat="",
+                style="primary",
+            )
+        ]
+    ]
+    pairs = [
+        ("proxy", "🌐 Proxy"),
+        ("vpn", "🛡️ VPN"),
+        ("gmail", "📧 Gmail"),
+        ("edu", "🎓 Edu Mail"),
+        ("outlook", "📨 Hotmail & Outlook"),
+        ("other", "📱 Social & Others"),
+    ]
+    buf: list[InlineKeyboardButton] = []
+    for key, label in pairs:
+        if key not in dis:
+            buf.append(
                 InlineKeyboardButton(
-                    text="🔍 Search Any Product (Live)",
-                    switch_inline_query_current_chat="",
-                    style="primary",
+                    text=label, callback_data=f"shop_grp:{key}", style="primary"
                 )
-            ],
+            )
+            if len(buf) == 2:
+                rows.append(buf)
+                buf = []
+    if buf:
+        rows.append(buf)
+
+    if "otp" not in dis:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="🌐 Proxy", callback_data="shop_grp:proxy", style="primary"
-                ),
-                InlineKeyboardButton(
-                    text="🛡️ VPN", callback_data="shop_grp:vpn", style="primary"
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📧 Gmail", callback_data="shop_grp:gmail", style="primary"
-                ),
-                InlineKeyboardButton(
-                    text="🎓 Edu Mail", callback_data="shop_grp:edu", style="primary"
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📨 Hotmail & Outlook",
-                    callback_data="shop_grp:outlook",
-                    style="primary",
-                ),
-                InlineKeyboardButton(
-                    text="📱 Social & Others",
-                    callback_data="shop_grp:other",
-                    style="primary",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="❌ Close", callback_data="buy_close", style="danger"
+                    text="📲 Virtual OTP Numbers (GetSmsWeb)",
+                    callback_data="shop_grp:otp",
+                    style="success",
                 )
-            ],
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="❌ Close", callback_data="buy_close", style="danger"
+            )
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_product_toggle_kb(disabled_groups: set[str]) -> InlineKeyboardMarkup:
+    items = [
+        ("proxy", "🌐 Proxy (H143)"),
+        ("vpn", "🛡️ VPN Accounts"),
+        ("gmail", "📧 Gmail & OTP"),
+        ("edu", "🎓 Edu Mail"),
+        ("outlook", "📨 Hotmail & Outlook"),
+        ("other", "📱 Social & Others"),
+        ("otp", "📲 Virtual OTP (GetSmsWeb)"),
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    for key, label in items:
+        is_on = key not in disabled_groups
+        badge = "✅ ON" if is_on else "⛔ OFF"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{label}: {badge}",
+                    callback_data=f"adm_tog_grp:{key}",
+                    style="success" if is_on else "danger",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="📲 Toggle Individual GetSmsWeb Services",
+                callback_data="adm_tog_otp_list:1",
+                style="primary",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_otp_toggle_kb(
+    services: list[dict[str, Any]],
+    disabled_otp: set[str],
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for s in services:
+        sid = str(s.get("id") or s.get("service_id") or "")
+        name = str(s.get("name") or s.get("service_name") or "Service")[:20]
+        country = str(s.get("country") or s.get("country_name") or "")[:10]
+        is_on = sid not in disabled_otp
+        badge = "✅" if is_on else "⛔"
+        lbl = f"{badge} {name} ({country})" if country else f"{badge} {name}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=lbl[:58],
+                    callback_data=f"adm_tog_otp:{sid}:{page}",
+                    style="success" if is_on else "danger",
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅️ Prev",
+                callback_data=f"adm_tog_otp_list:{page - 1}",
+                style="primary",
+            )
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="Next ➡️",
+                callback_data=f"adm_tog_otp_list:{page + 1}",
+                style="primary",
+            )
+        )
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Back to Product ON/OFF",
+                callback_data="adm_tog_back",
+                style="primary",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def shop_group_kb(
@@ -445,16 +543,10 @@ def wallet_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📱 bKash", callback_data="dep_method:bkash", style="primary"
-                ),
-                InlineKeyboardButton(
-                    text="📱 Nagad", callback_data="dep_method:nagad", style="primary"
-                ),
-                InlineKeyboardButton(
-                    text="🚀 Rocket",
-                    callback_data="dep_method:rocket",
-                    style="primary",
-                ),
+                    text="💳 Add Money (PipraPay)",
+                    callback_data="open_deposit",
+                    style="success",
+                )
             ],
             [
                 InlineKeyboardButton(
@@ -467,51 +559,46 @@ def wallet_kb() -> InlineKeyboardMarkup:
     )
 
 
-def deposit_methods_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def piprapay_checkout_kb(
+    pay_url: str, pp_id: str = "", deposit_id: int = 0
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="💳 Pay Now (bKash / Nagad / Rocket)",
+                url=pay_url,
+                style="success",
+            )
+        ]
+    ]
+    if pp_id:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="📱 bKash", callback_data="dep_method:bkash", style="primary"
-                ),
-                InlineKeyboardButton(
-                    text="📱 Nagad", callback_data="dep_method:nagad", style="primary"
-                ),
-                InlineKeyboardButton(
-                    text="🚀 Rocket",
-                    callback_data="dep_method:rocket",
+                    text="🔄 Check Payment Status",
+                    callback_data=f"pp_check:{pp_id}",
                     style="primary",
-                ),
-            ],
+                )
+            ]
+        )
+    elif deposit_id:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="❌ Cancel", callback_data="buy_close", style="danger"
+                    text="🔄 Check Payment Status",
+                    callback_data=f"pp_check_dep:{deposit_id}",
+                    style="primary",
                 )
-            ],
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="❌ Cancel", callback_data="buy_close", style="danger"
+            )
         ]
     )
-
-
-def deposit_submit_kb(method: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="📝 I Sent Money (Submit TrxID)",
-                    callback_data=f"dep_start:{method}",
-                    style="success",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="⬅️ Back", callback_data="open_deposit", style="primary"
-                ),
-                InlineKeyboardButton(
-                    text="❌ Cancel", callback_data="buy_close", style="danger"
-                ),
-            ],
-        ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def deposit_success_kb() -> InlineKeyboardMarkup:
@@ -551,35 +638,7 @@ def order_success_kb(product_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def deposit_mismatch_kb(method: str, support_username: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔄 Try Again (আবার চেষ্টা করুন)",
-                    callback_data=f"dep_start:{method}",
-                    style="primary",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📸 Send Screenshot to Admin",
-                    callback_data=f"dep_screenshot:{method}",
-                    style="success",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="💬 Contact Admin",
-                    url=f"https://t.me/{support_username}",
-                    style="primary",
-                ),
-                InlineKeyboardButton(
-                    text="❌ Cancel", callback_data="buy_close", style="danger"
-                ),
-            ],
-        ]
-    )
+
 
 
 def deposit_admin_kb(deposit_id: int) -> InlineKeyboardMarkup:
@@ -695,6 +754,153 @@ def otp_refresh_kb(target: str) -> InlineKeyboardMarkup:
                     text="🔍 Check Another",
                     callback_data="otp_another",
                     style="primary",
+                ),
+            ]
+        ]
+    )
+
+
+def admin_markup_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📧 Mail & Accounts %",
+                    callback_data="adm_mk:mail",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="🌐 Proxy %",
+                    callback_data="adm_mk:proxy",
+                    style="primary",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📲 Virtual OTP %",
+                    callback_data="adm_mk:otp",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="💵 OTP Min Profit (৳)",
+                    callback_data="adm_mk:otp_min",
+                    style="primary",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Reset All to Default",
+                    callback_data="adm_mk:reset",
+                    style="danger",
+                )
+            ],
+        ]
+    )
+
+
+def otp_services_kb(
+    services: list[dict[str, Any]],
+    page: int,
+    total_pages: int,
+    price_fn: Any,
+    currency_symbol: str = "৳",
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for s in services:
+        sid = str(s.get("id") or s.get("service_id") or "")
+        name = str(s.get("name") or s.get("service_name") or "Service")[:20]
+        country = str(s.get("country") or s.get("country_name") or "")[:12]
+        cost = float(s.get("price") or s.get("cost") or 0)
+        sell = price_fn(cost)
+        lbl = f"{name} ({country}) • {currency_symbol}{sell:.2f}" if country else f"{name} • {currency_symbol}{sell:.2f}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=lbl[:60],
+                    callback_data=f"gs_prod:{sid}",
+                    style="primary",
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅️ Prev", callback_data=f"gs_page:{page - 1}", style="primary"
+            )
+        )
+    if page < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="Next ➡️", callback_data=f"gs_page:{page + 1}", style="primary"
+            )
+        )
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Back to Shop", callback_data="shop_home", style="primary"
+            ),
+            InlineKeyboardButton(
+                text="❌ Close", callback_data="buy_close", style="danger"
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def otp_confirm_kb(service_id: str, has_balance: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_balance:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✅ Buy Number Now",
+                    callback_data=f"gs_buy:{service_id}",
+                    style="success",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Cancel", callback_data="buy_close", style="danger"
+                ),
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="💳 Add Money Now",
+                    callback_data="open_deposit",
+                    style="success",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Cancel", callback_data="buy_close", style="danger"
+                ),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Back to OTP List", callback_data="gs_page:1", style="primary"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def otp_order_kb(order_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 Check OTP Code",
+                    callback_data=f"gs_check:{order_id}",
+                    style="success",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Cancel & Refund",
+                    callback_data=f"gs_cancel:{order_id}",
+                    style="danger",
                 ),
             ]
         ]

@@ -27,16 +27,16 @@ class Settings:
     currency_symbol: str
     usd_to_bdt_rate: float
     markup_percent: float
-    bkash_number: str
-    bkash_type: str
-    nagad_number: str
-    nagad_type: str
-    rocket_number: str
-    rocket_type: str
     min_deposit: float
     support_username: str
-    sms_webhook_port: int
-    sms_webhook_secret: str
+    web_port: int
+    bot_public_url: str
+    piprapay_base_url: str
+    piprapay_api_key: str
+    getsmsweb_api_key: str
+    getsmsweb_buy_action: str
+    getsmsweb_status_action: str
+    getsmsweb_cancel_action: str
 
 
 settings = Settings(
@@ -51,14 +51,22 @@ settings = Settings(
     currency_symbol=os.getenv("CURRENCY_SYMBOL", "৳"),
     usd_to_bdt_rate=float(os.getenv("USD_TO_BDT_RATE", "125.0")),
     markup_percent=float(os.getenv("MARKUP_PERCENT", "25.0")),
-    bkash_number=os.getenv("BKASH_NUMBER", "017XXXXXXXX"),
-    bkash_type=os.getenv("BKASH_TYPE", "Personal (Send Money)"),
-    nagad_number=os.getenv("NAGAD_NUMBER", "018XXXXXXXX"),
-    nagad_type=os.getenv("NAGAD_TYPE", "Personal (Send Money)"),
-    rocket_number=os.getenv("ROCKET_NUMBER", "019XXXXXXXXX"),
-    rocket_type=os.getenv("ROCKET_TYPE", "Personal (Send Money)"),
     min_deposit=float(os.getenv("MIN_DEPOSIT", "100")),
     support_username=os.getenv("SUPPORT_USERNAME", "ProPROXYASellerSupport").lstrip("@"),
-    sms_webhook_port=int(os.getenv("PORT") or os.getenv("SMS_WEBHOOK_PORT", "8080")),
-    sms_webhook_secret=os.getenv("SMS_WEBHOOK_SECRET", "pro_proxya_sms_2026"),
+    web_port=int(
+        os.getenv("PORT")
+        or os.getenv("WEB_PORT")
+        or os.getenv("SMS_WEBHOOK_PORT", "8080")
+    ),
+    bot_public_url=(
+        os.getenv("BOT_PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL", "")
+    ).rstrip("/"),
+    piprapay_base_url=os.getenv(
+        "PIPRAPAY_BASE_URL", "https://sandbox.piprapay.com"
+    ).rstrip("/"),
+    piprapay_api_key=os.getenv("PIPRAPAY_API_KEY", ""),
+    getsmsweb_api_key=os.getenv("GETSMSWEB_API_KEY", ""),
+    getsmsweb_buy_action=os.getenv("GETSMSWEB_BUY_ACTION", ""),
+    getsmsweb_status_action=os.getenv("GETSMSWEB_STATUS_ACTION", ""),
+    getsmsweb_cancel_action=os.getenv("GETSMSWEB_CANCEL_ACTION", ""),
 )

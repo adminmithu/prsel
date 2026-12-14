@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import html
+import json
 import logging
 import traceback
 from typing import Any, Optional
@@ -31,7 +32,7 @@ import database as db
 import keyboards as kb
 from services import hotmail143, ledger
 from services.provider import fetch_h143_usage, get_provider
-from services.sms_parser import parse_bd_payment_sms
+from services import piprapay
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,6 +42,10 @@ logger = logging.getLogger("pro_proxya_seller")
 
 router = Router()
 _maintenance_mode: bool = False
+_bot_instance: Optional[Bot] = None
+_bot_username: str = ""
+_disabled_groups: set[str] = set()
+_disabled_otp: set[str] = set()
 
 
 async def _alert_admins(bot: Bot, text: str) -> None:
@@ -191,9 +196,6 @@ async def _guard_callback_middleware(
 
 class DepositStates(StatesGroup):
     waiting_amount = State()
-    waiting_sender = State()
-    waiting_trx = State()
-    waiting_screenshot = State()
 
 
 class UsageStates(StatesGroup):
@@ -778,7 +780,7 @@ async def cb_mail_buy(callback: CallbackQuery) -> None:
     if not deducted:
         await callback.message.edit_text(
             "⚠️ Insufficient balance! Please deposit first via <b>💳 Add Money</b>.",
-            reply_markup=kb.deposit_methods_kb(),
+            reply_markup=kb.wallet_kb(),
         )
         return
 
@@ -992,7 +994,7 @@ async def msg_shop(message: Message) -> None:
         "🛍️ <b>PRO PROXYA SELLER — STORE</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "🔍 রিয়েল-টাইম সার্চ করতে <b>Search Any Product</b> চাপুন অথবা নিচের ক্যাটাগরি বেছে নিন:",
-        reply_markup=kb.shop_home_kb(),
+        reply_markup=kb.shop_home_kb(_disabled_groups),
     )
 
 
@@ -1002,7 +1004,7 @@ async def cb_shop_home(callback: CallbackQuery) -> None:
         "🛍️ <b>PRO PROXYA SELLER — STORE</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "🔍 রিয়েল-টাইম সার্চ করতে <b>Search Any Product</b> চাপুন অথবা নিচের ক্যাটাগরি বেছে নিন:",
-        reply_markup=kb.shop_home_kb(),
+        reply_markup=kb.shop_home_kb(_disabled_groups),
     )
     await callback.answer()
 
@@ -1010,6 +1012,12 @@ async def cb_shop_home(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("shop_grp:"))
 async def cb_shop_group(callback: CallbackQuery) -> None:
     group_key = callback.data.split(":", 1)[1]
+    if group_key in _disabled_groups:
+        await callback.answer("⛔ This product category is currently disabled by Admin.", show_alert=True)
+        return
+    if group_key == "otp":
+        await _render_otp_services_page(callback, page=1)
+        return
     try:
         categories = await hotmail143.list_categories()
     except Exception:
@@ -1026,6 +1034,247 @@ async def cb_shop_group(callback: CallbackQuery) -> None:
         reply_markup=kb.shop_group_kb(matched),
     )
     await callback.answer()
+
+
+
+
+async def _render_otp_services_page(callback: CallbackQuery, page: int = 1) -> None:
+    if "otp" in _disabled_groups:
+        await callback.answer("⛔ Virtual OTP is currently disabled by Admin.", show_alert=True)
+        return
+    if not settings.getsmsweb_api_key:
+        await callback.answer(
+            "⚠️ GETSMSWEB_API_KEY is not configured yet.", show_alert=True
+        )
+        return
+    try:
+        raw_services = await getsmsweb.get_services()
+    except Exception as exc:
+        await callback.answer(f"❌ GetSmsWeb error: {exc}", show_alert=True)
+        return
+
+    services = [
+        s
+        for s in raw_services
+        if str(s.get("id") or s.get("service_id") or "") not in _disabled_otp
+    ]
+    if not services:
+        await callback.message.edit_text(
+            "📲 <b>Virtual OTP Numbers (GetSmsWeb)</b>\n\nNo active services available right now.",
+            reply_markup=kb.shop_home_kb(_disabled_groups),
+        )
+        await callback.answer()
+        return
+
+    per_page = 8
+    total_pages = max(1, (len(services) + per_page - 1) // per_page)
+    page = max(1, min(page, total_pages))
+    slice_items = services[(page - 1) * per_page : page * per_page]
+
+    await callback.message.edit_text(
+        f"📲 <b>Virtual OTP Numbers (GetSmsWeb)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📄 Page <b>{page}/{total_pages}</b> ({len(services)} services)\n"
+        f"👇 Select a service to buy a virtual number:",
+        reply_markup=kb.otp_services_kb(
+            slice_items,
+            page=page,
+            total_pages=total_pages,
+            price_fn=getsmsweb.apply_otp_markup,
+            currency_symbol=settings.currency_symbol,
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("gs_page:"))
+async def cb_gs_page(callback: CallbackQuery) -> None:
+    page = int(callback.data.split(":", 1)[1])
+    await _render_otp_services_page(callback, page=page)
+
+
+@router.callback_query(F.data.startswith("gs_prod:"))
+async def cb_gs_prod(callback: CallbackQuery) -> None:
+    sid = callback.data.split(":", 1)[1]
+    if "otp" in _disabled_groups or sid in _disabled_otp:
+        await callback.answer("⛔ This service is currently disabled by Admin.", show_alert=True)
+        return
+    try:
+        services = await getsmsweb.get_services()
+    except Exception as exc:
+        await callback.answer(f"❌ Error: {exc}", show_alert=True)
+        return
+
+    svc = next(
+        (s for s in services if str(s.get("id") or s.get("service_id") or "") == sid),
+        None,
+    )
+    if not svc:
+        await callback.answer("Service not found.", show_alert=True)
+        return
+
+    name = str(svc.get("name") or svc.get("service_name") or "Service")
+    country = str(svc.get("country") or svc.get("country_name") or "Global")
+    cost = float(svc.get("price") or svc.get("cost") or 0)
+    sell = getsmsweb.apply_otp_markup(cost)
+    stock = svc.get("stock") or svc.get("count") or "Available"
+
+    user = await db.get_user(callback.from_user.id)
+    bal = user["balance"] if user else 0.0
+    has_bal = bal >= sell
+    sym = settings.currency_symbol
+
+    await callback.message.edit_text(
+        f"📲 <b>{html.escape(name)} ({html.escape(country)})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"💵 <b>Price:</b> <b>{sym}{sell:.2f}</b>\n"
+        f"📦 <b>Stock:</b> {html.escape(str(stock))}\n"
+        f"💰 <b>Your Balance:</b> <code>{sym}{bal:.2f}</code>\n\n"
+        f"{'✅ Ready to buy!' if has_bal else f'⚠️ Need {sym}{sell - bal:.2f} more'}",
+        reply_markup=kb.otp_confirm_kb(sid, has_bal),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("gs_buy:"))
+async def cb_gs_buy(callback: CallbackQuery) -> None:
+    sid = callback.data.split(":", 1)[1]
+    if "otp" in _disabled_groups or sid in _disabled_otp:
+        await callback.answer("⛔ This service is currently disabled.", show_alert=True)
+        return
+    if not settings.getsmsweb_buy_action:
+        await callback.answer(
+            "⚠️ GETSMSWEB_BUY_ACTION is not set yet. Configure it in .env from your GetSmsWeb API docs.",
+            show_alert=True,
+        )
+        return
+
+    try:
+        services = await getsmsweb.get_services()
+    except Exception as exc:
+        await callback.answer(f"❌ Error: {exc}", show_alert=True)
+        return
+
+    svc = next(
+        (s for s in services if str(s.get("id") or s.get("service_id") or "") == sid),
+        None,
+    )
+    if not svc:
+        await callback.answer("Service not found.", show_alert=True)
+        return
+
+    name = str(svc.get("name") or svc.get("service_name") or "Service")
+    country = str(svc.get("country") or svc.get("country_name") or "Global")
+    cost = float(svc.get("price") or svc.get("cost") or 0)
+    sell = getsmsweb.apply_otp_markup(cost)
+
+    user_id = callback.from_user.id
+    if not await db.deduct_balance_if_sufficient(user_id, sell):
+        await callback.message.edit_text(
+            "⚠️ Insufficient balance! Please deposit first via <b>💳 Add Money</b>.",
+            reply_markup=kb.wallet_kb(),
+        )
+        return
+
+    try:
+        res = await getsmsweb.buy_global_number(sid)
+    except Exception as exc:
+        await db.add_balance(user_id, sell)
+        await callback.message.edit_text(
+            f"❌ Number purchase failed (balance refunded): <code>{html.escape(str(exc))}</code>"
+        )
+        return
+
+    phone = str(res.get("number") or res.get("phone") or res.get("phone_number") or "Unknown")
+    up_id = str(res.get("id") or res.get("order_id") or res.get("activation_id") or "")
+    order = await db.create_otp_order(
+        user_id=user_id,
+        upstream_order_id=up_id,
+        service_id=sid,
+        service_name=name,
+        country=country,
+        phone_number=phone,
+        cost_price=cost,
+        sell_price=sell,
+    )
+    sym = settings.currency_symbol
+    await callback.message.edit_text(
+        f"📲 <b>VIRTUAL NUMBER ACTIVATED</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏷️ <b>Service:</b> {html.escape(name)} ({html.escape(country)})\n"
+        f"📞 <b>Number:</b> <code>{html.escape(phone)}</code>\n"
+        f"💵 <b>Paid:</b> {sym}{sell:.2f}\n\n"
+        f"⏳ Request OTP in the app, then tap <b>🔄 Check OTP Code</b> below.",
+        reply_markup=kb.otp_order_kb(order["id"]),
+    )
+    await callback.answer("Number purchased!")
+
+
+@router.callback_query(F.data.startswith("gs_check:"))
+async def cb_gs_check(callback: CallbackQuery) -> None:
+    order_id = int(callback.data.split(":", 1)[1])
+    order = await db.get_otp_order(order_id)
+    if not order or order["user_id"] != callback.from_user.id:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    if order["status"] == "completed" and order.get("otp_code"):
+        await callback.answer(f"✅ OTP: {order['otp_code']}", show_alert=True)
+        return
+    if order["status"] != "waiting":
+        await callback.answer(f"Order is {order['status']}.", show_alert=True)
+        return
+
+    try:
+        res = await getsmsweb.check_otp_status(order["upstream_order_id"])
+    except Exception as exc:
+        await callback.answer(f"❌ Error: {exc}", show_alert=True)
+        return
+
+    code = str(res.get("code") or res.get("otp") or res.get("sms") or "").strip()
+    if not code:
+        await callback.answer("⏳ Waiting for SMS/OTP... Try again in a few seconds.", show_alert=True)
+        return
+
+    await db.update_otp_order_code(order_id, code)
+    await callback.message.edit_text(
+        f"✅ <b>OTP RECEIVED!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏷️ <b>Service:</b> {html.escape(order['service_name'])}\n"
+        f"📞 <b>Number:</b> <code>{html.escape(order['phone_number'])}</code>\n"
+        f"🔐 <b>OTP Code:</b> <code>{html.escape(code)}</code>",
+    )
+    await callback.answer("OTP received!")
+
+
+@router.callback_query(F.data.startswith("gs_cancel:"))
+async def cb_gs_cancel(callback: CallbackQuery) -> None:
+    order_id = int(callback.data.split(":", 1)[1])
+    order = await db.get_otp_order(order_id)
+    if not order or order["user_id"] != callback.from_user.id:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    if order["status"] != "waiting":
+        await callback.answer(f"Cannot cancel ({order['status']}).", show_alert=True)
+        return
+
+    try:
+        await getsmsweb.cancel_number(order["upstream_order_id"])
+    except Exception as exc:
+        await callback.answer(f"❌ Cancel failed: {exc}", show_alert=True)
+        return
+
+    refunded_order, ok = await db.cancel_and_refund_otp_order(order_id)
+    if ok and refunded_order:
+        sym = settings.currency_symbol
+        await callback.message.edit_text(
+            f"🔄 <b>ORDER CANCELLED &amp; REFUNDED</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📞 <b>Number:</b> <code>{html.escape(refunded_order['phone_number'])}</code>\n"
+            f"💰 <b>Refunded:</b> <b>{sym}{refunded_order['sell_price']:.2f}</b> added back to your wallet."
+        )
+        await callback.answer("Refunded!")
+    else:
+        await callback.answer("Already processed.", show_alert=True)
 
 
 @router.inline_query()
@@ -1079,7 +1328,7 @@ async def msg_buy_proxy(message: Message) -> None:
     packages = await provider.get_packages()
     await message.answer(
         "🛒 <b>H143 Proxy Packages</b>\n\nSelect a package to buy:",
-        reply_markup=kb.proxy_packages_kb(packages, settings.currency_symbol),
+        reply_markup=kb.proxy_packages_kb([{**p, "price": getsmsweb.apply_proxy_markup(float(p["price"]))} for p in packages], settings.currency_symbol),
     )
 
 
@@ -1089,7 +1338,7 @@ async def cb_buy_back_pkgs(callback: CallbackQuery) -> None:
     packages = await provider.get_packages()
     await callback.message.edit_text(
         "🛒 <b>H143 Proxy Packages</b>\n\nSelect a package to buy:",
-        reply_markup=kb.proxy_packages_kb(packages, settings.currency_symbol),
+        reply_markup=kb.proxy_packages_kb([{**p, "price": getsmsweb.apply_proxy_markup(float(p["price"]))} for p in packages], settings.currency_symbol),
     )
     await callback.answer()
 
@@ -1101,7 +1350,7 @@ async def _build_package_card(
     pkg = await provider.get_package(package_id)
     user = await db.get_user(user_id)
     balance = user["balance"] if user else 0.0
-    unit_price = float(pkg["price"])
+    unit_price = getsmsweb.apply_proxy_markup(float(pkg["price"]))
     total_price = round(unit_price * quantity, 2)
     has_balance = balance >= total_price
     sym = settings.currency_symbol
@@ -1186,12 +1435,12 @@ async def cb_buy_confirm(callback: CallbackQuery) -> None:
         await callback.message.edit_text(f"❌ {exc}")
         return
 
-    total_price = round(float(pkg["price"]) * quantity, 2)
+    total_price = round(getsmsweb.apply_proxy_markup(float(pkg["price"])) * quantity, 2)
     deducted = await db.deduct_balance_if_sufficient(user_id, total_price)
     if not deducted:
         await callback.message.edit_text(
             "⚠️ Insufficient balance! Please deposit first via <b>💳 Add Money</b>.",
-            reply_markup=kb.deposit_methods_kb(),
+            reply_markup=kb.wallet_kb(),
         )
         return
 
@@ -1259,58 +1508,118 @@ async def cb_buy_close(callback: CallbackQuery) -> None:
 # ── DEPOSIT (ADD MONEY) FLOW ──────────────────────────────────────────
 
 
+async def _notify_piprapay_success(
+    bot: Bot, deposit: dict[str, Any]
+) -> None:
+    user_id = int(deposit["user_id"])
+    sym = settings.currency_symbol
+    trx_id = str(deposit.get("trx_id") or deposit.get("pp_id") or "")
+    method = str(deposit.get("method") or "piprapay").title()
+    amount = float(deposit["amount"])
+
+    ledger.append_log_line(
+        f"DEPOSIT #{deposit['id']} | User: {user_id} | {method.upper()} | +{sym}{amount:.2f} | TrxID: {trx_id} | PIPRAPAY-AUTO"
+    )
+    updated = await db.get_user(user_id)
+    new_bal = updated["balance"] if updated else amount
+
+    try:
+        await bot.send_message(
+            user_id,
+            f"✅ <b>DEPOSIT SUCCESSFUL (PipraPay)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"<blockquote>💵 <b>Amount Added:</b> <b>{sym}{amount:.2f}</b>\n"
+            f"🏦 <b>Method:</b> {html.escape(method)}  •  <b>Status:</b> Verified ✓\n"
+            f"🧾 <b>TrxID:</b> <code>{html.escape(trx_id)}</code>\n"
+            f"🆔 <b>Receipt:</b> <code>#{deposit['id']}</code></blockquote>\n\n"
+            f"💰 <b>Wallet Balance:</b> <b>{sym}{new_bal:.2f}</b>\n"
+            f"🛍️ <i>Funds are ready — tap Shop to order!</i>",
+            reply_markup=kb.deposit_success_kb(),
+        )
+    except Exception as exc:
+        logger.error("Failed to notify user %s on PipraPay success: %s", user_id, exc)
+
+    user_name = html.escape((updated or {}).get("full_name") or f"User {user_id}")
+    for admin_id in settings.admin_ids:
+        try:
+            await bot.send_message(
+                admin_id,
+                f"⚡ <b>PipraPay Deposit Verified #{deposit['id']}</b>\n"
+                f"👤 {user_name} (<code>{user_id}</code>)\n"
+                f"🏦 {html.escape(method.upper())} | 💵 {sym}{amount:.2f} | 🧾 <code>{html.escape(trx_id)}</code>",
+            )
+        except Exception:
+            pass
+
+
+async def _finalize_piprapay_payment(
+    pp_id: str, deposit_id: Optional[int] = None
+) -> tuple[Optional[dict[str, Any]], bool, str]:
+    clean_pp = str(pp_id or "").strip()
+    if not clean_pp:
+        return None, False, "missing_pp_id"
+
+    verified = await piprapay.verify_payment(clean_pp)
+    if not verified:
+        return None, False, "verify_failed"
+
+    status_val = str(verified.get("status") or "").strip().lower()
+    if status_val not in ("completed", "paid", "success"):
+        return None, False, status_val or "pending"
+
+    meta = verified.get("metadata") if isinstance(verified.get("metadata"), dict) else {}
+    meta_dep_id = deposit_id or meta.get("deposit_id")
+    meta_user_id = meta.get("user_id")
+
+    amount = float(verified.get("amount") or verified.get("total") or 0)
+    if amount <= 0:
+        existing = await db.get_deposit_by_pp_id(clean_pp)
+        if existing:
+            amount = float(existing["amount"])
+
+    method = str(verified.get("payment_method") or "piprapay")
+    sender_number = str(verified.get("sender_number") or verified.get("customer_email_mobile") or "PipraPay")
+    trx_id = str(verified.get("transaction_id") or clean_pp)
+
+    deposit, newly_approved = await db.complete_piprapay_deposit(
+        pp_id=clean_pp,
+        deposit_id=int(meta_dep_id) if meta_dep_id else None,
+        user_id=int(meta_user_id) if meta_user_id else None,
+        amount=amount,
+        method=method,
+        sender_number=sender_number,
+        trx_id=trx_id,
+    )
+    if newly_approved and deposit and _bot_instance is not None:
+        await _notify_piprapay_success(_bot_instance, deposit)
+    return deposit, newly_approved, "completed"
+
+
 @router.message(F.text == "💳 Add Money")
 async def msg_add_money(message: Message, state: FSMContext) -> None:
     await state.clear()
     await _ensure_user(message)
+    await state.set_state(DepositStates.waiting_amount)
     await message.answer(
-        f"💳 <b>Add Money to Wallet</b>\n"
-        f"Minimum deposit: <b>{settings.currency_symbol}{settings.min_deposit:.0f}</b>\n\n"
-        f"Select your payment method:",
-        reply_markup=kb.deposit_methods_kb(),
+        f"💳 <b>Add Money via PipraPay</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚡ Instant auto-verify with <b>bKash, Nagad, Rocket &amp; Upay</b>.\n"
+        f"💵 Minimum deposit: <b>{settings.currency_symbol}{settings.min_deposit:.0f}</b>\n\n"
+        f"👇 Enter the <b>amount</b> you want to deposit:",
+        reply_markup=kb.cancel_kb(),
     )
 
 
 @router.callback_query(F.data == "open_deposit")
-async def cb_open_deposit(callback: CallbackQuery) -> None:
-    await callback.message.edit_text(
-        f"💳 <b>Add Money to Wallet</b>\n"
-        f"Minimum deposit: <b>{settings.currency_symbol}{settings.min_deposit:.0f}</b>\n\n"
-        f"Select your payment method:",
-        reply_markup=kb.deposit_methods_kb(),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("dep_method:"))
-async def cb_dep_method(callback: CallbackQuery) -> None:
-    method = callback.data.split(":", 1)[1]
-    if method == "bkash":
-        number, ptype, label = settings.bkash_number, settings.bkash_type, "bKash"
-    elif method == "nagad":
-        number, ptype, label = settings.nagad_number, settings.nagad_type, "Nagad"
-    else:
-        number, ptype, label = settings.rocket_number, settings.rocket_type, "Rocket"
-
-    await callback.message.edit_text(
-        f"📱 <b>{label} Deposit Instructions</b>\n\n"
-        f"1️⃣ Open your <b>{label}</b> app and choose <b>{ptype}</b>.\n"
-        f"2️⃣ Send money to: <code>{html.escape(number)}</code>\n"
-        f"3️⃣ Copy the <b>Transaction ID (TrxID)</b>.\n"
-        f"4️⃣ Tap the button below to submit your payment details.",
-        reply_markup=kb.deposit_submit_kb(method),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("dep_start:"))
-async def cb_dep_start(callback: CallbackQuery, state: FSMContext) -> None:
-    method = callback.data.split(":", 1)[1]
-    await state.update_data(method=method)
+async def cb_open_deposit(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     await state.set_state(DepositStates.waiting_amount)
     await callback.message.answer(
-        f"💵 Enter the <b>amount</b> you sent via <b>{method.upper()}</b> "
-        f"(Minimum {settings.currency_symbol}{settings.min_deposit:.0f}):",
+        f"💳 <b>Add Money via PipraPay</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚡ Instant auto-verify with <b>bKash, Nagad, Rocket &amp; Upay</b>.\n"
+        f"💵 Minimum deposit: <b>{settings.currency_symbol}{settings.min_deposit:.0f}</b>\n\n"
+        f"👇 Enter the <b>amount</b> you want to deposit:",
         reply_markup=kb.cancel_kb(),
     )
     await callback.answer()
@@ -1319,7 +1628,7 @@ async def cb_dep_start(callback: CallbackQuery, state: FSMContext) -> None:
 @router.message(DepositStates.waiting_amount)
 async def fsm_dep_amount(message: Message, state: FSMContext) -> None:
     try:
-        amount = float((message.text or "").strip())
+        amount = round(float((message.text or "").strip()), 2)
     except ValueError:
         await message.answer("⚠️ Please enter a valid numeric amount (e.g. 500):")
         return
@@ -1330,173 +1639,118 @@ async def fsm_dep_amount(message: Message, state: FSMContext) -> None:
         )
         return
 
-    await state.update_data(amount=round(amount, 2))
-    await state.set_state(DepositStates.waiting_sender)
-    await message.answer("📱 Enter your <b>Sender Mobile Number</b> (e.g. 017XXXXXXXX):")
-
-
-@router.message(DepositStates.waiting_sender)
-async def fsm_dep_sender(message: Message, state: FSMContext) -> None:
-    sender = (message.text or "").strip()
-    if len(sender) < 6 or len(sender) > 20:
-        await message.answer("⚠️ Please enter a valid phone number:")
-        return
-
-    await state.update_data(sender_number=sender)
-    await state.set_state(DepositStates.waiting_trx)
-    await message.answer("🧾 Enter the <b>Transaction ID (TrxID)</b>:")
-
-
-@router.message(DepositStates.waiting_trx)
-async def fsm_dep_trx(message: Message, state: FSMContext, bot: Bot) -> None:
-    trx_id = (message.text or "").strip().upper()
-    if len(trx_id) < 4:
-        await message.answer("⚠️ সঠিক <b>TrxID</b> দিন (কমপক্ষে ৪ অক্ষর):")
-        return
-
-    data = await state.get_data()
-    method = data["method"]
-    amount = float(data["amount"])
-    sender_number = data["sender_number"]
-    await state.update_data(trx_id=trx_id)
-
-    user = await _ensure_user(message)
-    sym = settings.currency_symbol
-
-    # 1. Try instant SMS Auto-Verify
-    verified = await db.claim_sms_payment(
-        user_id=user["telegram_id"],
-        method=method,
-        expected_amount=amount,
-        sender_number=sender_number,
-        trx_id=trx_id,
-    )
-    if verified:
-        ledger.append_log_line(
-            f"DEPOSIT #{verified['id']} | User: {user['telegram_id']} | {method.upper()} | +{sym}{verified['amount']:.2f} | TrxID: {trx_id} | AUTO-APPROVED"
-        )
+    if not settings.piprapay_api_key:
         await state.clear()
-        updated = await db.get_user(user["telegram_id"])
-        new_bal = updated["balance"] if updated else amount
         await message.answer(
-            "💳 ব্যালেন্স আপডেট হয়েছে!",
+            "⚠️ PipraPay API Key is not configured yet. Please contact Admin.",
             reply_markup=kb.main_menu_kb(_is_admin(message.from_user.id)),
         )
-        await message.answer(
-            f"✅ <b>DEPOSIT SUCCESSFUL</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"<blockquote>💵 <b>Amount Added:</b> <b>{sym}{verified['amount']:.2f}</b>\n"
-            f"🏦 <b>Method:</b> {method.title()}  •  <b>Status:</b> Verified ✓\n"
-            f"🧾 <b>TrxID:</b> <code>{html.escape(trx_id)}</code>\n"
-            f"🆔 <b>Receipt:</b> <code>#{verified['id']}</code></blockquote>\n\n"
-            f"💰 <b>Wallet Balance:</b> <b>{sym}{new_bal:.2f}</b>\n"
-            f"🛍️ <i>Funds are ready — tap Shop to order!</i>",
-            reply_markup=kb.deposit_success_kb(),
-        )
-        for admin_id in settings.admin_ids:
-            try:
-                await bot.send_message(
-                    admin_id,
-                    f"⚡ <b>Auto-Verified Deposit #{verified['id']}</b>\n"
-                    f"👤 {html.escape(user['full_name'])} (<code>{user['telegram_id']}</code>)\n"
-                    f"🏦 {method.upper()} | 💵 {sym}{verified['amount']:.2f} | 🧾 <code>{html.escape(trx_id)}</code>",
-                )
-            except Exception:
-                pass
         return
 
-    # 2. Not matched in SMS database -> Ask to retry, send screenshot, or contact admin
-    await state.set_state(None)
-    await message.answer(
-        f"❌ <b>পেমেন্ট ভেরিফাই করা যায়নি!</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"<blockquote>আপনার দেওয়া <b>TrxID</b> (<code>{html.escape(trx_id)}</code>) অথবা <b>Amount</b> (<code>{sym}{amount:.2f}</code>) আমাদের রিসিভড SMS-এর সাথে মেলেনি।</blockquote>\n\n"
-        f"👇 নিচের যেকোনো একটি অপশন বেছে নিন:\n"
-        f"• <b>🔄 Try Again:</b> ভুল তথ্য দিয়ে থাকলে আবার চেষ্টা করুন\n"
-        f"• <b>📸 Send Screenshot:</b> পেমেন্টের স্ক্রিনশট অ্যাডমিনকে পাঠান\n"
-        f"• <b>💬 Contact Admin:</b> সরাসরি অ্যাডমিনের সাথে কথা বলুন",
-        reply_markup=kb.deposit_mismatch_kb(method, settings.support_username),
-    )
-
-
-@router.callback_query(F.data.startswith("dep_screenshot:"))
-async def cb_dep_screenshot(callback: CallbackQuery, state: FSMContext) -> None:
-    method = callback.data.split(":", 1)[1]
-    data = await state.get_data()
-    if not data.get("method"):
-        await state.update_data(
-            method=method,
-            amount=0.0,
-            sender_number="Screenshot",
-            trx_id=f"SS-{callback.from_user.id}",
-        )
-    await state.set_state(DepositStates.waiting_screenshot)
-    await callback.message.answer(
-        "📸 আপনার পেমেন্টের <b>স্ক্রিনশট (Photo)</b> এখানে পাঠান (ক্যাপশনে চাইলে TrxID/Amount লিখতে পারেন):",
-        reply_markup=kb.cancel_kb(),
-    )
-    await callback.answer()
-
-
-@router.message(DepositStates.waiting_screenshot, F.photo)
-async def fsm_dep_screenshot(message: Message, state: FSMContext, bot: Bot) -> None:
-    data = await state.get_data()
     user = await _ensure_user(message)
-    method = data.get("method", "bkash")
-    amount = float(data.get("amount") or settings.min_deposit)
-    sender_number = data.get("sender_number") or "Screenshot"
-    trx_id = data.get("trx_id") or f"SS-{message.message_id}"
+    deposit = await db.create_piprapay_deposit(user_id=user["telegram_id"], amount=amount)
+
+    base = settings.bot_public_url or "https://example.com"
+    redirect_url = f"{base}/pay/success"
+    cancel_url = f"{base}/pay/cancel"
+    webhook_url = f"{base}/api/piprapay-webhook"
+    email_mobile = f"@{user['username']}" if user.get("username") else f"tg_{user['telegram_id']}@telegram.org"
 
     try:
-        deposit = await db.create_deposit(
-            user_id=user["telegram_id"],
-            method=method,
+        charge = await piprapay.create_charge(
+            full_name=user.get("full_name") or f"User {user['telegram_id']}",
+            email_mobile=email_mobile,
             amount=amount,
-            sender_number=sender_number,
-            trx_id=trx_id,
+            metadata={
+                "user_id": str(user["telegram_id"]),
+                "deposit_id": str(deposit["id"]),
+            },
+            redirect_url=redirect_url,
+            cancel_url=cancel_url,
+            webhook_url=webhook_url,
+            currency="BDT",
         )
-    except ValueError:
-        deposit = await db.create_deposit(
-            user_id=user["telegram_id"],
-            method=method,
-            amount=amount,
-            sender_number=sender_number,
-            trx_id=f"{trx_id}-{message.message_id}",
+    except Exception as exc:
+        logger.error("PipraPay create_charge failed: %s", exc)
+        await db.update_deposit_status(deposit["id"], "rejected", admin_note=f"Create charge error: {exc}")
+        await state.clear()
+        await message.answer(
+            f"❌ Payment link তৈরি করা যায়নি: <code>{html.escape(str(exc))}</code>",
+            reply_markup=kb.main_menu_kb(_is_admin(message.from_user.id)),
         )
+        return
+
+    pp_id = charge.get("pp_id") or ""
+    pay_url = charge["pay_url"]
+    if pp_id:
+        await db.attach_piprapay_id(deposit["id"], pp_id)
 
     await state.clear()
     sym = settings.currency_symbol
     await message.answer(
-        f"✅ <b>স্ক্রিনশট অ্যাডমিনের কাছে পাঠানো হয়েছে!</b>\n"
-        f"🆔 Request ID: <b>#{deposit['id']}</b>\n"
-        f"⏳ অ্যাডমিন যাচাই করে শীঘ্রই ব্যালেন্স যোগ করে দেবেন।",
+        "💳 পেমেন্ট লিংক তৈরি হয়েছে!",
         reply_markup=kb.main_menu_kb(_is_admin(message.from_user.id)),
     )
-
-    photo_id = message.photo[-1].file_id
-    caption = (
-        f"📸 <b>Deposit Screenshot #{deposit['id']}</b>\n\n"
-        f"👤 <b>User:</b> {html.escape(user['full_name'])} (<code>{user['telegram_id']}</code>)\n"
-        f"🏦 <b>Method:</b> {method.upper()}\n"
-        f"💵 <b>Claimed Amount:</b> {sym}{amount:.2f}\n"
-        f"🧾 <b>TrxID:</b> <code>{html.escape(deposit['trx_id'])}</code>\n"
-        f"💬 <b>Note:</b> {html.escape(message.caption or 'None')}"
+    await message.answer(
+        f"🧾 <b>PipraPay Checkout</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 <b>Deposit ID:</b> <code>#{deposit['id']}</code>\n"
+        f"💵 <b>Amount:</b> <b>{sym}{amount:.2f}</b>\n\n"
+        f"1️⃣ Tap <b>Pay Now</b> below to open checkout.\n"
+        f"2️⃣ Complete payment via <b>bKash, Nagad, Rocket or Upay</b>.\n"
+        f"3️⃣ Your balance will be added automatically once verified!",
+        reply_markup=kb.piprapay_checkout_kb(pay_url, pp_id=pp_id, deposit_id=deposit["id"]),
     )
-    for admin_id in settings.admin_ids:
+
+
+@router.callback_query(F.data.startswith("pp_check:"))
+async def cb_pp_check(callback: CallbackQuery) -> None:
+    pp_id = callback.data.split(":", 1)[1]
+    try:
+        deposit, newly_approved, status_str = await _finalize_piprapay_payment(pp_id)
+    except Exception as exc:
+        await callback.answer(f"❌ Verification error: {exc}", show_alert=True)
+        return
+
+    if status_str == "completed" and deposit:
+        if newly_approved:
+            await callback.answer("✅ Payment verified! Balance added.", show_alert=True)
+        else:
+            await callback.answer("✅ This payment was already verified and credited!", show_alert=True)
         try:
-            await bot.send_photo(
-                chat_id=admin_id,
-                photo=photo_id,
-                caption=caption,
-                reply_markup=kb.deposit_admin_kb(deposit["id"]),
-            )
-        except Exception as exc:
-            logger.error("Failed to send screenshot to admin %s: %s", admin_id, exc)
+            await callback.message.edit_reply_markup(reply_markup=kb.deposit_success_kb())
+        except Exception:
+            pass
+    else:
+        await callback.answer(
+            f"⏳ Payment status: {status_str}. Please complete payment first.",
+            show_alert=True,
+        )
 
 
-@router.message(DepositStates.waiting_screenshot)
-async def fsm_dep_screenshot_invalid(message: Message) -> None:
-    await message.answer("⚠️ অনুগ্রহ করে একটি <b>Photo / Screenshot</b> পাঠান অথবা <b>❌ Cancel</b> চাপুন:")
+@router.callback_query(F.data.startswith("pp_check_dep:"))
+async def cb_pp_check_dep(callback: CallbackQuery) -> None:
+    dep_id = int(callback.data.split(":", 1)[1])
+    dep = await db.get_user_deposits(callback.from_user.id, limit=20)
+    matched = next((d for d in dep if int(d["id"]) == dep_id), None)
+    if not matched:
+        await callback.answer("Deposit not found.", show_alert=True)
+        return
+    if matched["status"] == "approved":
+        await callback.answer("✅ Already approved and credited!", show_alert=True)
+        return
+    pp_id = matched.get("pp_id") or ""
+    if not pp_id:
+        await callback.answer("⏳ Waiting for PipraPay webhook confirmation.", show_alert=True)
+        return
+    try:
+        deposit, _, status_str = await _finalize_piprapay_payment(pp_id, deposit_id=dep_id)
+        if status_str == "completed" and deposit:
+            await callback.answer("✅ Payment verified! Balance added.", show_alert=True)
+        else:
+            await callback.answer(f"⏳ Payment status: {status_str}", show_alert=True)
+    except Exception as exc:
+        await callback.answer(f"❌ Error: {exc}", show_alert=True)
 
 
 # ── ADMIN PANEL & APPROVAL ────────────────────────────────────────────
@@ -1562,6 +1816,21 @@ async def msg_admin_reload(message: Message) -> None:
         "mail_markup_percent", str(settings.mail_markup_percent)
     )
     hotmail143.set_runtime_markup(float(saved_markup))
+    saved_proxy_mk = await db.get_setting("proxy_markup_percent", "0.0")
+    getsmsweb.set_proxy_markup(float(saved_proxy_mk))
+    saved_otp_mk = await db.get_setting("otp_markup_percent", "25.0")
+    saved_otp_min = await db.get_setting("otp_min_profit", "5.0")
+    getsmsweb.set_otp_pricing(float(saved_otp_mk), float(saved_otp_min))
+    try:
+        _disabled_groups.clear()
+        _disabled_groups.update(json.loads(await db.get_setting("disabled_groups", "[]")))
+    except Exception:
+        pass
+    try:
+        _disabled_otp.clear()
+        _disabled_otp.update(json.loads(await db.get_setting("disabled_otp", "[]")))
+    except Exception:
+        pass
     _maintenance_mode = (await db.get_setting("maintenance_mode", "0")) == "1"
     api_status = "OK"
     try:
@@ -1857,36 +2126,203 @@ async def cb_admin_ban(callback: CallbackQuery) -> None:
     await callback.answer("User banned!" if banned else "User unbanned!")
 
 
-@router.message(F.text == "💲 Set Markup %")
+def _profit_dashboard_text() -> str:
+    otp_pct, otp_min = getsmsweb.get_otp_pricing()
+    sym = settings.currency_symbol
+    return (
+        f"💲 <b>PROFIT &amp; MARKUP SETTINGS</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📧 <b>Mail &amp; Accounts (Hotmail143):</b> <b>{hotmail143.get_runtime_markup():.1f}%</b> <i>(Default: {settings.mail_markup_percent:.1f}%)</i>\n"
+        f"🌐 <b>Proxy Packages:</b> <b>{getsmsweb.get_proxy_markup():.1f}%</b> <i>(Default: 0.0%)</i>\n"
+        f"📲 <b>Virtual OTP (GetSmsWeb):</b> <b>{otp_pct:.1f}%</b> <i>(Default: 25.0%)</i>\n"
+        f"💵 <b>OTP Minimum Profit:</b> <b>{sym}{otp_min:.2f}</b> <i>(Default: {sym}5.00)</i>\n\n"
+        f"👇 Select a category below to customize or reset to default:"
+    )
+
+
+@router.message(F.text.in_({"💲 Profit & Markup", "💲 Set Markup %"}))
 async def msg_admin_markup(message: Message, state: FSMContext) -> None:
     if not _is_admin(message.from_user.id):
         return
-    await state.set_state(AdminStates.waiting_markup)
+    await state.clear()
     await message.answer(
-        f"💲 Current Markup: <b>{hotmail143.get_runtime_markup():.1f}%</b>\n\n"
-        f"Enter new <b>Profit Markup %</b> (e.g. <code>40</code> for 40%):",
+        _profit_dashboard_text(),
+        reply_markup=kb.admin_markup_kb(),
+    )
+
+
+@router.callback_query(F.data.startswith("adm_mk:"))
+async def cb_adm_mk(callback: CallbackQuery, state: FSMContext) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("⛔ Admin only.", show_alert=True)
+        return
+    target = callback.data.split(":", 1)[1]
+    if target == "reset":
+        hotmail143.set_runtime_markup(settings.mail_markup_percent)
+        getsmsweb.set_proxy_markup(0.0)
+        getsmsweb.set_otp_pricing(25.0, 5.0)
+        await db.set_setting("mail_markup_percent", str(settings.mail_markup_percent))
+        await db.set_setting("proxy_markup_percent", "0.0")
+        await db.set_setting("otp_markup_percent", "25.0")
+        await db.set_setting("otp_min_profit", "5.0")
+        await callback.message.edit_text(
+            _profit_dashboard_text(),
+            reply_markup=kb.admin_markup_kb(),
+        )
+        await callback.answer("🔄 All markups reset to default!")
+        return
+
+    labels = {
+        "mail": "📧 Mail & Accounts Markup % (e.g. 25)",
+        "proxy": "🌐 Proxy Markup % (e.g. 15)",
+        "otp": "📲 Virtual OTP Markup % (e.g. 30)",
+        "otp_min": f"💵 Virtual OTP Minimum Fixed Profit in {settings.currency_symbol} (e.g. 5)",
+    }
+    await state.update_data(markup_target=target)
+    await state.set_state(AdminStates.waiting_markup)
+    await callback.message.answer(
+        f"✏️ Enter new value for <b>{labels.get(target, target)}</b>:",
         reply_markup=kb.cancel_kb(),
     )
+    await callback.answer()
 
 
 @router.message(AdminStates.waiting_markup)
 async def fsm_admin_markup(message: Message, state: FSMContext) -> None:
     try:
-        pct = float((message.text or "").strip())
+        val = float((message.text or "").strip())
     except ValueError:
-        await message.answer("⚠️ Enter a valid percentage number (e.g. 40):")
+        await message.answer("⚠️ Enter a valid number (e.g. 25):")
         return
-    if pct < 0 or pct > 500:
+    if val < 0 or val > 500:
         await message.answer("⚠️ Enter a value between 0 and 500:")
         return
 
+    data = await state.get_data()
+    target = data.get("markup_target", "mail")
     await state.clear()
-    hotmail143.set_runtime_markup(pct)
-    await db.set_setting("mail_markup_percent", str(pct))
+
+    if target == "proxy":
+        getsmsweb.set_proxy_markup(val)
+        await db.set_setting("proxy_markup_percent", str(val))
+    elif target == "otp":
+        _, cur_min = getsmsweb.get_otp_pricing()
+        getsmsweb.set_otp_pricing(val, cur_min)
+        await db.set_setting("otp_markup_percent", str(val))
+    elif target == "otp_min":
+        cur_pct, _ = getsmsweb.get_otp_pricing()
+        getsmsweb.set_otp_pricing(cur_pct, val)
+        await db.set_setting("otp_min_profit", str(val))
+    else:
+        hotmail143.set_runtime_markup(val)
+        await db.set_setting("mail_markup_percent", str(val))
+
     await message.answer(
-        f"✅ Profit Markup updated to <b>{pct:.1f}%</b>!",
+        f"✅ Updated successfully!\n\n{_profit_dashboard_text()}",
         reply_markup=kb.admin_menu_kb(),
     )
+
+
+@router.message(F.text == "🔀 Product ON/OFF")
+async def msg_admin_product_toggle(message: Message, state: FSMContext) -> None:
+    if not _is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer(
+        "🔀 <b>PRODUCT &amp; CATEGORY VISIBILITY</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Tap any category below to turn it <b>ON</b> or <b>OFF</b> for users:",
+        reply_markup=kb.admin_product_toggle_kb(_disabled_groups),
+    )
+
+
+@router.callback_query(F.data == "adm_tog_back")
+async def cb_adm_tog_back(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("⛔ Admin only.", show_alert=True)
+        return
+    await callback.message.edit_text(
+        "🔀 <b>PRODUCT &amp; CATEGORY VISIBILITY</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Tap any category below to turn it <b>ON</b> or <b>OFF</b> for users:",
+        reply_markup=kb.admin_product_toggle_kb(_disabled_groups),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm_tog_grp:"))
+async def cb_adm_tog_grp(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("⛔ Admin only.", show_alert=True)
+        return
+    key = callback.data.split(":", 1)[1]
+    if key in _disabled_groups:
+        _disabled_groups.remove(key)
+        status = "ON ✅"
+    else:
+        _disabled_groups.add(key)
+        status = "OFF ⛔"
+    await db.set_setting("disabled_groups", json.dumps(sorted(_disabled_groups)))
+    await callback.message.edit_reply_markup(
+        reply_markup=kb.admin_product_toggle_kb(_disabled_groups)
+    )
+    await callback.answer(f"{key.upper()} is now {status}")
+
+
+@router.callback_query(F.data.startswith("adm_tog_otp_list:"))
+async def cb_adm_tog_otp_list(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("⛔ Admin only.", show_alert=True)
+        return
+    if not settings.getsmsweb_api_key:
+        await callback.answer("⚠️ GETSMSWEB_API_KEY is not configured yet.", show_alert=True)
+        return
+    page = int(callback.data.split(":", 1)[1])
+    try:
+        services = await getsmsweb.get_services()
+    except Exception as exc:
+        await callback.answer(f"❌ GetSmsWeb error: {exc}", show_alert=True)
+        return
+
+    per_page = 8
+    total_pages = max(1, (len(services) + per_page - 1) // per_page)
+    page = max(1, min(page, total_pages))
+    slice_items = services[(page - 1) * per_page : page * per_page]
+
+    await callback.message.edit_text(
+        f"📲 <b>GETSMSWEB SERVICES ON/OFF (Page {page}/{total_pages})</b>\n"
+        f"Tap a service to enable/disable it:",
+        reply_markup=kb.admin_otp_toggle_kb(slice_items, _disabled_otp, page, total_pages),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm_tog_otp:"))
+async def cb_adm_tog_otp(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("⛔ Admin only.", show_alert=True)
+        return
+    _, sid, raw_page = callback.data.split(":", 2)
+    page = int(raw_page)
+    if sid in _disabled_otp:
+        _disabled_otp.remove(sid)
+        status = "ON ✅"
+    else:
+        _disabled_otp.add(sid)
+        status = "OFF ⛔"
+    await db.set_setting("disabled_otp", json.dumps(sorted(_disabled_otp)))
+    try:
+        services = await getsmsweb.get_services()
+        per_page = 8
+        total_pages = max(1, (len(services) + per_page - 1) // per_page)
+        page = max(1, min(page, total_pages))
+        slice_items = services[(page - 1) * per_page : page * per_page]
+        await callback.message.edit_reply_markup(
+            reply_markup=kb.admin_otp_toggle_kb(slice_items, _disabled_otp, page, total_pages)
+        )
+    except Exception:
+        pass
+    await callback.answer(f"Service #{sid} is now {status}")
 
 
 @router.callback_query(F.data == "adm_refresh")
@@ -2023,56 +2459,111 @@ async def cb_deposit_decision(callback: CallbackQuery, bot: Bot) -> None:
         pass
 
 
-async def _handle_sms_webhook(request: web.Request) -> web.Response:
+async def _handle_piprapay_webhook(request: web.Request) -> web.Response:
+    received_key = (
+        request.headers.get("mh-piprapay-api-key")
+        or request.headers.get("Mh-Piprapay-Api-Key")
+        or ""
+    )
+    if settings.piprapay_api_key and received_key != settings.piprapay_api_key:
+        return web.json_response({"status": False, "message": "Unauthorized"}, status=401)
+
     try:
         payload = await request.json()
     except Exception:
         post_data = await request.post()
         payload = dict(post_data)
 
-    secret = str(
-        payload.get("secret")
-        or request.headers.get("X-SMS-Secret", "")
-        or request.query.get("secret", "")
+    pp_id = str(payload.get("pp_id") or "").strip()
+    if not pp_id:
+        return web.json_response({"status": False, "message": "pp_id required"}, status=400)
+
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    dep_id = meta.get("deposit_id")
+
+    try:
+        _, newly_approved, status_str = await _finalize_piprapay_payment(
+            pp_id, deposit_id=int(dep_id) if dep_id else None
+        )
+        return web.json_response(
+            {"status": True, "pp_id": pp_id, "payment_status": status_str, "credited": newly_approved}
+        )
+    except Exception as exc:
+        logger.error("PipraPay webhook error for %s: %s", pp_id, exc)
+        return web.json_response({"status": False, "message": str(exc)}, status=500)
+
+
+def _html_redirect_page(title: str, subtitle: str, ok: bool) -> web.Response:
+    bot_link = f"https://t.me/{_bot_username}" if _bot_username else "https://t.me"
+    color = "#16a34a" if ok else "#dc2626"
+    body = f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>{html.escape(title)}</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 16px; }}
+    .card {{ background: #1e293b; border-radius: 16px; padding: 28px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,.35); }}
+    h1 {{ color: {color}; font-size: 22px; margin-bottom: 10px; }}
+    p {{ color: #cbd5e1; font-size: 15px; line-height: 1.5; margin-bottom: 22px; }}
+    a.btn {{ display: inline-block; background: #2563eb; color: #fff; text-decoration: none; padding: 12px 22px; border-radius: 10px; font-weight: 600; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>{html.escape(title)}</h1>
+    <p>{html.escape(subtitle)}</p>
+    <a class="btn" href="{html.escape(bot_link)}">Return to Telegram Bot</a>
+  </div>
+</body>
+</html>"""
+    return web.Response(text=body, content_type="text/html")
+
+
+async def _handle_pay_success(request: web.Request) -> web.Response:
+    pp_id = request.query.get("pp_id") or request.query.get("invoice_id") or ""
+    if not pp_id and request.method == "POST":
+        try:
+            post_data = await request.post()
+            pp_id = str(post_data.get("pp_id") or post_data.get("invoice_id") or "")
+        except Exception:
+            pass
+    if pp_id:
+        try:
+            await _finalize_piprapay_payment(pp_id)
+        except Exception as exc:
+            logger.warning("Redirect fallback verify failed for %s: %s", pp_id, exc)
+    return _html_redirect_page(
+        "Payment Received",
+        "Your payment has been submitted. You can return to the Telegram bot now.",
+        ok=True,
     )
-    if settings.sms_webhook_secret and secret != settings.sms_webhook_secret:
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
 
-    sender = str(payload.get("sender") or payload.get("from") or "")
-    text = str(payload.get("message") or payload.get("text") or payload.get("body") or "")
-    parsed = parse_bd_payment_sms(sender, text)
-    if not parsed:
-        return web.json_response({"ok": True, "ignored": True})
 
-    saved = await db.save_sms_payment(
-        trx_id=parsed["trx_id"],
-        method=parsed["method"],
-        amount=parsed["amount"],
-        sender_number=parsed["sender_number"],
-        raw_text=text,
+async def _handle_pay_cancel(request: web.Request) -> web.Response:
+    return _html_redirect_page(
+        "Payment Cancelled",
+        "Your payment was cancelled. No funds were deducted.",
+        ok=False,
     )
-    logger.info(
-        "SMS payment received: %s %s %s (saved=%s)",
-        parsed["method"],
-        parsed["amount"],
-        parsed["trx_id"],
-        saved,
-    )
-    return web.json_response({"ok": True, "saved": saved, "trx_id": parsed["trx_id"]})
 
 
-async def _start_sms_server() -> None:
+async def _start_web_server() -> None:
     app = web.Application()
     app.router.add_get(
-        "/", lambda _: web.json_response({"status": "ok", "bot": "Pro PROXYA Seller"})
+        "/", lambda _: web.json_response({"status": "ok", "bot": "Pro PROXYA Seller", "gateway": "PipraPay"})
     )
-    app.router.add_post("/api/sms-webhook", _handle_sms_webhook)
+    app.router.add_post("/api/piprapay-webhook", _handle_piprapay_webhook)
+    app.router.add_get("/pay/success", _handle_pay_success)
+    app.router.add_post("/pay/success", _handle_pay_success)
+    app.router.add_get("/pay/cancel", _handle_pay_cancel)
     app.router.add_get("/health", lambda _: web.json_response({"status": "ok"}))
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", settings.sms_webhook_port)
+    site = web.TCPSite(runner, "0.0.0.0", settings.web_port)
     await site.start()
-    logger.info("SMS Auto-Verify Webhook listening on port %s", settings.sms_webhook_port)
+    logger.info("PipraPay Web Server listening on port %s", settings.web_port)
 
 
 async def main() -> None:
@@ -2092,8 +2583,15 @@ async def main() -> None:
     )
     dp = Dispatcher()
     dp.include_router(router)
+    global _bot_instance, _bot_username
+    _bot_instance = bot
+    try:
+        me = await bot.get_me()
+        _bot_username = me.username or ""
+    except Exception:
+        pass
 
-    await _start_sms_server()
+    await _start_web_server()
     asyncio.create_task(_daily_24h_report_loop(bot))
     logger.info("Starting Pro PROXYA Seller Bot...")
     await bot.delete_webhook(drop_pending_updates=True)
